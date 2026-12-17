@@ -71,7 +71,7 @@ export function BoardCards({
           values={board}
           labels={board.map((_, i) => `Community card ${i + 1}`)}
           used={board.filter(Boolean)}
-          onChange={(i, card) => setBoard(replaceAt(board, i, card))}
+          onChange={(i, card) => setBoard((prev) => replaceAt(prev, i, card))}
           className="grid grid-cols-5 gap-1 sm:gap-2"
         />
         {stale && (
@@ -88,6 +88,7 @@ export function BoardCards({
           type="submit"
           className={`${primary} mt-5 w-full`}
           disabled={busy || stale}
+          onMouseDown={(e) => e.preventDefault()}
         >
           {dealing ? `Save ${name} cards` : "Save community cards"}
         </button>
@@ -212,7 +213,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
             labels={board.map((_, i) => `Community card ${i + 1}`)}
             used={used}
             disabled={busy}
-            onChange={(i, card) => setBoard(replaceAt(board, i, card))}
+            onChange={(i, card) => setBoard((prev) => replaceAt(prev, i, card))}
             className="grid grid-cols-5 gap-1 sm:gap-2"
           />
         </div>
@@ -256,10 +257,10 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
                     used={used}
                     disabled={muck || busy}
                     onChange={(i, card) =>
-                      setHands({
-                        ...hands,
-                        [p.id]: replaceAt(hands[p.id], i, card),
-                      })
+                      setHands((prev) => ({
+                        ...prev,
+                        [p.id]: replaceAt(prev[p.id], i, card),
+                      }))
                     }
                     className="grid grid-cols-2 gap-3"
                   />
@@ -281,6 +282,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
           type="submit"
           className={`${primary} mt-5 w-full`}
           disabled={busy}
+          onMouseDown={(e) => e.preventDefault()}
         >
           Save showdown cards
         </button>
