@@ -653,14 +653,31 @@ test("same-profile Poker guests compete, recover revoked seats and isolate negot
     await second.getByRole("button", { name: "Request seat" }).click();
     await host.getByRole("button", { name: "Approve Alex" }).click();
     await expect(second.getByText("Your seat: Alex")).toBeVisible();
+    await second.evaluate(() => sessionStorage.setItem("e2e-fail-ice", "1"));
+    await second.addInitScript(() => {
+      const realFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/ice") && sessionStorage.getItem("e2e-fail-ice")) {
+          sessionStorage.removeItem("e2e-fail-ice");
+          return new Response(
+            JSON.stringify({ error: "Startup unavailable" }),
+            {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return realFetch(input, init);
+      };
+    });
     await second.goto("about:blank");
     await host.getByRole("button", { name: "Disconnect Alex" }).click();
-    await second.route(
-      "**/rooms/*/ice",
-      (route) =>
-        route.fulfill({ status: 503, json: { error: "Startup unavailable" } }),
-      { times: 1 },
-    );
     await second.goto("/poker");
     await expect(second.getByRole("alert")).toHaveText("Startup unavailable");
     await second.evaluate(() => window.dispatchEvent(new Event("online")));

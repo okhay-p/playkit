@@ -654,15 +654,28 @@ test("typing and tabbing saves five board cards and updates showdown guidance", 
   await page.getByLabel("Casey card 2").focus();
   await page.keyboard.type("kc");
   const save = page.getByRole("button", { name: "Save showdown cards" });
-  await page.keyboard.press("Tab");
+  const observeTab = async () => {
+    await save.evaluate((el) => {
+      el.dataset.tabPrevented = "";
+      el.addEventListener(
+        "keydown",
+        (e) => {
+          el.dataset.tabPrevented = String(e.defaultPrevented);
+        },
+        { once: true },
+      );
+    });
+    await page.keyboard.press("Tab");
+    return save.getAttribute("data-tab-prevented");
+  };
+  expect(await observeTab()).toBe("true");
   await expect(save).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(page.getByLabel("Casey card 2")).toBeFocused();
   await page.keyboard.type("kd");
   await expect(save).toBeFocused();
   await page.clock.fastForward(400);
-  await page.keyboard.press("Tab");
-  await expect(save).not.toBeFocused();
+  expect(await observeTab()).toBe("false");
   await page.clock.resume();
   await page.getByRole("button", { name: "Save showdown cards" }).click();
   await expect(dialog).toHaveCount(0);

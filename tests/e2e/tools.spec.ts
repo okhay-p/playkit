@@ -527,12 +527,26 @@ test("pending requests survive host and guest reloads without taking over anothe
   await expect(
     host.getByRole("button", { name: "Approve Jordan" }),
   ).toHaveCount(0);
-  await second.route(
-    "**/rooms/*/ice",
-    (route) =>
-      route.fulfill({ status: 503, json: { error: "Startup unavailable" } }),
-    { times: 1 },
-  );
+  await second.evaluate(() => sessionStorage.setItem("e2e-fail-ice", "1"));
+  await second.addInitScript(() => {
+    const realFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.includes("/ice") && sessionStorage.getItem("e2e-fail-ice")) {
+        sessionStorage.removeItem("e2e-fail-ice");
+        return new Response(JSON.stringify({ error: "Startup unavailable" }), {
+          status: 503,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return realFetch(input, init);
+    };
+  });
   await second.reload();
   await expect(second.getByRole("alert")).toHaveText("Startup unavailable");
   await second.evaluate(() => window.dispatchEvent(new Event("online")));
