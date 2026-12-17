@@ -18,7 +18,7 @@ export function Join() {
         Join the physical table from your phone. The host approves your seat
         before you can play.
       </p>
-      {error || sync.error ? (
+      {sync.role !== "guest" && (error || sync.error) ? (
         <p role="alert" className="mb-3 text-red-700">
           {error || sync.error}
         </p>
@@ -57,9 +57,7 @@ export function Join() {
           {sync.notice && <p className="mt-4 text-sm">{sync.notice}</p>}
         </form>
       ) : (
-        <>
-          <PhoneStatus />
-        </>
+        <PhoneStatus />
       )}
       <Link to="/" className="mt-5 block text-sm font-bold text-play-blue">
         ← The toolkit

@@ -1,8 +1,14 @@
+import {
+  seatTaken,
+  seatRevoked,
+  JoinProgress,
+  type JoinPhase,
+} from "../sync/join-progress";
 import { useSyncExternalStore } from "react";
 import { z } from "zod";
 import { createId } from "../id";
 import { PeerTransport } from "../sync/transport";
-import { createSecret } from "../sync/credentials";
+import { createSecret, GuestOwnership } from "../sync/credentials";
 import { roomSchema, token, peerId } from "../sync/signaling";
 import { signalingEndpoint } from "../sync/controller";
 import {
@@ -42,6 +48,7 @@ const guestSchema = z.object({
   seat: z.string().nullable(),
   endpoint: z.url(),
   view: viewSchema.nullable(),
+  requestedSeat: z.string().optional(),
 });
 export const toolWireSchema = z.discriminatedUnion("type", [
   z.object({
@@ -56,7 +63,18 @@ export const toolWireSchema = z.discriminatedUnion("type", [
     seats: z.array(seat).max(10),
   }),
   z.object({
+    type: z.literal("seat-rejected"),
+    version: z.literal(2),
+    seat: z.string(),
+  }),
+  z.object({
+    type: z.literal("seat-received"),
+    version: z.literal(2),
+    id: z.string().min(1).max(128),
+  }),
+  z.object({
     type: z.literal("seat"),
+    id: z.string().min(1).max(128).optional(),
     version: z.literal(2),
     seat: z.string(),
   }),
@@ -88,6 +106,7 @@ type Wire = z.infer<typeof toolWireSchema>;
 type Host = z.infer<typeof hostSchema>;
 type Guest = z.infer<typeof guestSchema>;
 type State = {
+  joinPhase: JoinPhase;
   role: "host" | "guest" | null;
   host: Host | null;
   guest: Guest | null;
@@ -97,10 +116,12 @@ type State = {
   seats: z.infer<typeof seat>[];
   view: GameView | null;
   remoteEdits: boolean;
+  transportError: string | null;
   error: string | null;
   busy: boolean;
 };
 let state: State = {
+  joinPhase: "connecting",
   role: null,
   host: null,
   guest: null,
@@ -109,6 +130,7 @@ let state: State = {
   requests: [],
   seats: [],
   view: null,
+  transportError: null,
   remoteEdits: false,
   error: null,
   busy: false,
@@ -129,6 +151,7 @@ export function useToolPhones() {
     () => state,
   );
 }
+const progress = new JoinProgress((joinPhase) => publish({ joinPhase }));
 let transport: PeerTransport<Wire> | undefined, unsub: (() => void) | undefined;
 const requests = new Map<string, { name: string; credential: string }>();
 let pending:
@@ -142,11 +165,14 @@ let pending:
 function writeHost(host: Host) {
   localStorage.setItem(`playkit-tools-host:${host.kind}`, JSON.stringify(host));
 }
+const guestKey = "playkit-tools-guest";
+const owner = new GuestOwnership(guestKey);
 function writeGuest(guest: Guest) {
-  localStorage.setItem("playkit-tools-guest", JSON.stringify(guest));
+  owner.storage.setItem(guestKey, JSON.stringify(guest));
 }
 function stopTransport() {
   transport?.stop();
+  progress.reset();
   transport = undefined;
   unsub?.();
   unsub = undefined;
@@ -158,7 +184,13 @@ function stopTransport() {
     );
     pending = undefined;
   }
-  publish({ connected: false, peers: [], requests: [], busy: false });
+  publish({
+    transportError: null,
+    connected: false,
+    peers: [],
+    requests: [],
+    busy: false,
+  });
 }
 function roster() {
   const g = state.host ? toolsStore.get(state.host.kind).game : null;
@@ -168,6 +200,10 @@ function roster() {
       claimed: state.host!.bindings.some((b) => b.seat === p.id),
     })) || []
   );
+}
+function sendRoster(peer: string) {
+  if (!state.host?.bindings.some((b) => b.peer === peer))
+    transport?.send(peer, { type: "roster", version: 2, seats: roster() });
 }
 function sendView(peer: string) {
   const host = state.host,
@@ -217,6 +253,7 @@ async function connectHost(host: Host) {
     error: null,
     remoteEdits: host.remoteEdits,
   });
+  let failedPeer: string | undefined;
   const authenticated = new Set<string>();
   transport = new PeerTransport<Wire>({
     endpoint: host.endpoint,
@@ -225,11 +262,20 @@ async function connectHost(host: Host) {
     role: "host",
     secret: host.hostSecret,
     parse: (v) => toolWireSchema.parse(v),
+    peerError: (peer, reason) => {
+      failedPeer = peer;
+      publish({ transportError: "Phone " + peer.slice(0, 6) + ": " + reason });
+    },
     status: (connected, error, expired) => {
-      publish({ connected, error: error || null });
+      publish({ connected, transportError: error ?? null });
       if (expired) void closeToolJoining(false);
     },
-    open: () => {},
+    open: (peer) => {
+      if (failedPeer === peer) {
+        failedPeer = undefined;
+        publish({ transportError: null });
+      }
+    },
     close: (peer) => {
       authenticated.delete(peer);
       requests.delete(peer);
@@ -244,18 +290,37 @@ async function connectHost(host: Host) {
         if (existing && existing.credential !== m.credential) return;
         authenticated.add(peer);
         requests.set(peer, { name: m.name, credential: m.credential });
-        publish({ peers: [...new Set([...state.peers, peer])] });
-        transport?.send(peer, { type: "roster", version: 2, seats: roster() });
+        publish({
+          peers: [...new Set([...state.peers, peer])],
+          seats: roster(),
+        });
+        sendRoster(peer);
         sendView(peer);
       } else if (authenticated.has(peer) && m.type === "seat") {
+        if (state.host?.bindings.some((b) => b.peer === peer)) return;
         const request = requests.get(peer);
-        if (request && roster().some((s) => s.id === m.seat && !s.claimed))
+        if (request && roster().some((s) => s.id === m.seat && !s.claimed)) {
           publish({
             requests: [
               ...state.requests.filter((r) => r.peer !== peer),
               { peer, seat: m.seat, ...request },
             ],
           });
+          if (m.id)
+            transport?.send(peer, {
+              type: "seat-received",
+              version: 2,
+              id: m.id,
+            });
+        } else {
+          publish({ requests: state.requests.filter((r) => r.peer !== peer) });
+          transport?.send(peer, {
+            type: "seat-rejected",
+            version: 2,
+            seat: m.seat,
+          });
+          sendRoster(peer);
+        }
       } else if (m.type === "action") {
         let error: string | undefined;
         try {
@@ -303,7 +368,7 @@ async function connectHost(host: Host) {
     }
     for (const peer of state.peers) {
       sendView(peer);
-      transport?.send(peer, { type: "roster", version: 2, seats: roster() });
+      sendRoster(peer);
     }
   });
   await transport.start();
@@ -364,10 +429,20 @@ export function approveToolPhone(peer: string) {
     bindings: [...h.bindings.filter((b) => b.peer !== peer), r],
   };
   writeHost(host);
-  publish({ host, requests: state.requests.filter((r) => r.peer !== peer) });
+  for (const other of state.requests)
+    if (other.peer !== peer && other.seat === r.seat)
+      transport?.send(other.peer, {
+        type: "seat-rejected",
+        version: 2,
+        seat: r.seat,
+      });
+  publish({
+    host,
+    requests: state.requests.filter((other) => other.seat !== r.seat),
+  });
   for (const p of state.peers) {
     sendView(p);
-    transport?.send(p, { type: "roster", version: 2, seats: roster() });
+    sendRoster(p);
   }
 }
 export function revokeToolPhone(peer: string) {
@@ -377,8 +452,7 @@ export function revokeToolPhone(peer: string) {
   writeHost(host);
   publish({ host });
   transport?.send(peer, { type: "revoked", version: 2 });
-  for (const p of state.peers)
-    transport?.send(p, { type: "roster", version: 2, seats: roster() });
+  for (const p of state.peers) sendRoster(p);
 }
 export function allowToolEdits(allowed: boolean) {
   if (!state.host) return;
@@ -405,6 +479,29 @@ export async function closeToolJoining(remote = true) {
   stopTransport();
   publish({ role: null, host: null });
 }
+function clearSeat(error: string) {
+  const guest = {
+    ...state.guest!,
+    seat: null,
+    view: null,
+    requestedSeat: undefined,
+  };
+  progress.roster(true);
+  if (pending) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(error));
+    pending = undefined;
+  }
+  writeGuest(guest);
+  publish({
+    guest,
+    view: null,
+    connected: false,
+    remoteEdits: false,
+    busy: false,
+    error,
+  });
+}
 async function connectGuest(guest: Guest) {
   stopTransport();
   publish({
@@ -416,6 +513,7 @@ async function connectGuest(guest: Guest) {
     seats: [],
     remoteEdits: false,
   });
+  if (!guest.seat) progress.connect();
   transport = new PeerTransport<Wire>({
     endpoint: guest.endpoint,
     room: guest.room,
@@ -423,36 +521,56 @@ async function connectGuest(guest: Guest) {
     credential: guest.credential,
     secret: guest.invitation,
     role: "guest",
+    peerError: (_peer, transportError) => publish({ transportError }),
     parse: (v) => toolWireSchema.parse(v),
     status: (connected, error, expired) => {
       if (!connected) publish({ connected: false });
-      if (error) publish({ error });
+      if (error) publish({ transportError: error });
       if (expired) leaveToolPhone();
     },
-    open: () =>
+    open: () => {
       transport?.sendHost({
         type: "hello",
         version: 2,
         credential: guest.credential,
         name: guest.name,
-      }),
-    close: () => publish({ connected: false }),
+      });
+      const seat = state.guest?.requestedSeat;
+      if (seat) sendSeat(seat, progress.replay());
+    },
+    close: () => {
+      if (!state.guest?.seat) progress.disconnected();
+      publish({ connected: false });
+    },
     message: async (_peer, m) => {
-      if (m.type === "roster") publish({ seats: m.seats });
+      if (!state.guest) return;
+      if (state.transportError) publish({ transportError: null });
+      if (m.type === "roster") {
+        if (state.guest.seat) clearSeat(seatRevoked);
+        else progress.roster();
+        publish({ seats: m.seats });
+      } else if (m.type === "seat-rejected") {
+        if (state.guest.requestedSeat === m.seat) clearSeat(seatTaken);
+      } else if (m.type === "seat-received") progress.receipt(m.id);
       else if (m.type === "view" && state.guest) {
         if (
           state.view?.id === m.view.id &&
           state.view.revision > m.view.revision
         )
           return;
-        const next = { ...state.guest, seat: m.seat, view: m.view };
+        progress.reset();
+        const next = {
+          ...state.guest,
+          requestedSeat: undefined,
+          seat: m.seat,
+          view: m.view,
+        };
         writeGuest(next);
         publish({
           guest: next,
           view: m.view,
           connected: true,
           remoteEdits: m.remoteEdits,
-          error: null,
         });
       } else if (m.type === "ack" && pending?.id === m.id) {
         clearTimeout(pending.timer);
@@ -461,16 +579,7 @@ async function connectGuest(guest: Guest) {
         pending = undefined;
         publish({ busy: false, ...(m.error ? { error: m.error } : {}) });
       } else if (m.type === "closed") leaveToolPhone();
-      else if (m.type === "revoked" && state.guest) {
-        const next = { ...state.guest, seat: null, view: null };
-        writeGuest(next);
-        publish({
-          guest: next,
-          view: null,
-          connected: false,
-          error: "Your seat was disconnected. Request approval again.",
-        });
-      }
+      else if (m.type === "revoked") clearSeat(seatRevoked);
     },
   });
   await transport.start();
@@ -481,6 +590,7 @@ export async function joinToolPhone(
 ) {
   const endpoint = signalingEndpoint();
   if (!endpoint) throw new Error("Phone joining is not configured.");
+  await restoring;
   const old = state.guest?.room === invitation.room ? state.guest : null;
   const g = guestSchema.parse({
     ...invitation,
@@ -491,22 +601,52 @@ export async function joinToolPhone(
     seat: old?.seat || null,
     view: old?.view || null,
   });
+  if (!old) await owner.fresh(g.peer, detachToolGuest);
   writeGuest(g);
   await connectGuest(g);
 }
-export async function restoreToolGuest(expectedRoom?: string) {
-  const raw = localStorage.getItem("playkit-tools-guest");
+let restoring: Promise<void> | undefined;
+export function restoreToolGuest(expectedRoom?: string) {
+  return (restoring ??= restore(expectedRoom).finally(() => {
+    restoring = undefined;
+  }));
+}
+async function restore(expectedRoom?: string) {
+  if (state.guest) return;
+  const raw =
+    sessionStorage.getItem(guestKey) ?? localStorage.getItem(guestKey);
   if (!raw) return;
   const g = guestSchema.safeParse(JSON.parse(raw));
-  if (g.success && (!expectedRoom || g.data.room === expectedRoom))
+  if (!g.success || (expectedRoom && g.data.room !== expectedRoom)) return;
+  if (await owner.acquire(g.data.peer, false, detachToolGuest))
     await connectGuest(g.data);
 }
 export function requestToolSeat(seat: string) {
-  transport?.sendHost({ type: "seat", version: 2, seat });
+  if (!state.guest || state.guest.seat) return;
+  const guest = { ...state.guest, requestedSeat: seat };
+  writeGuest(guest);
+  publish({ guest, error: null });
+  sendSeat(seat, progress.send());
+}
+function sendSeat(seat: string, id: string) {
+  transport?.sendHost({ type: "seat", version: 2, seat, id });
+}
+function detachToolGuest() {
+  stopTransport();
+  publish({
+    role: null,
+    guest: null,
+    view: null,
+    seats: [],
+    connected: false,
+    transportError: null,
+    error: "This phone connection is already active in another tab.",
+  });
 }
 export function leaveToolPhone() {
   stopTransport();
-  localStorage.removeItem("playkit-tools-guest");
+  owner.storage.removeItem(guestKey);
+  owner.release();
   publish({ role: null, guest: null, view: null, seats: [], error: null });
 }
 export async function reconnectToolPhones() {
@@ -550,5 +690,6 @@ export function submitToolAction(command: GameCommand) {
 }
 export function suspendToolPhones() {
   stopTransport();
+  owner.release();
   publish({ role: null, host: null, guest: null, view: null });
 }

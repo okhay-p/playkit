@@ -22,7 +22,19 @@ export const wireSchema = z.discriminatedUnion("type", [
     name: z.string().trim().min(1).max(24),
   }),
   z.object({
+    type: z.literal("seat-rejected"),
+    removed: z.boolean().optional(),
+    version: z.literal(1),
+    seat: z.string(),
+  }),
+  z.object({
+    type: z.literal("seat-received"),
+    version: z.literal(1),
+    id: z.string().min(1).max(128),
+  }),
+  z.object({
     type: z.literal("request-seat"),
+    id: z.string().min(1).max(128).optional(),
     version: z.literal(1),
     seat: z.string().min(1).max(128),
     name: z.string().trim().min(1).max(24).optional(),

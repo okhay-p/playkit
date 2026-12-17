@@ -25,6 +25,7 @@ export function CardSlots({
   labels,
   used,
   disabled = false,
+  required = false,
   onChange,
   className,
 }: {
@@ -32,6 +33,7 @@ export function CardSlots({
   labels: string[];
   used: string[];
   disabled?: boolean;
+  required?: boolean;
   onChange: (index: number, card: string) => void;
   className: string;
 }) {
@@ -47,7 +49,12 @@ export function CardSlots({
   const highlighted = available[cursor === -1 && query ? 0 : cursor];
   const optionId = (card: string) => `${listId}-${card}`;
 
-  function pick(index: number, card: string, input: Element | null) {
+  function pick(
+    index: number,
+    card: string,
+    input: Element | null,
+    typed = false,
+  ) {
     onChange(index, card);
     setQuery("");
     setCursor(-1);
@@ -55,7 +62,33 @@ export function CardSlots({
     // The slot's own data-empty attribute is stale until React commits this pick.
     if (input instanceof HTMLInputElement) input.dataset.empty = "false";
     focusNextEmptySlot(form ?? null, input ?? undefined);
-    if (document.activeElement === input) setActive(null);
+    const target = document.activeElement;
+    if (target === input) setActive(null);
+    // A completed card already advanced focus. Consume just the next plain Tab
+    // if it follows the typed card, including across rows or onto Save.
+    else if (typed && target instanceof HTMLElement && form?.contains(target)) {
+      const advancedAt = performance.now();
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      target.addEventListener("blur", () => controller.abort(), options);
+      target.addEventListener("pointerdown", () => controller.abort(), options);
+      target.addEventListener(
+        "keydown",
+        (event) => {
+          controller.abort();
+          if (
+            performance.now() - advancedAt <= 350 &&
+            event.key === "Tab" &&
+            !event.shiftKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            !event.metaKey
+          )
+            event.preventDefault();
+        },
+        options,
+      );
+    }
   }
   function keyDown(event: KeyboardEvent<HTMLInputElement>, index: number) {
     const input = event.currentTarget;
@@ -106,6 +139,7 @@ export function CardSlots({
             key={i}
             data-card-slot
             data-empty={!value}
+            data-missing={required && !value}
             aria-label={labels[i]}
             role="combobox"
             aria-autocomplete="list"
@@ -142,7 +176,7 @@ export function CardSlots({
                 found.length === 1 &&
                 (found[0] === value || !used.includes(found[0]))
               )
-                pick(i, found[0], event.target);
+                pick(i, found[0], event.target, true);
               else setQuery(text);
             }}
           />

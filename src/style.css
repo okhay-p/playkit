@@ -235,6 +235,10 @@ a:focus-visible {
       border-color: #cbd5e1;
     }
   }
+  .field[data-missing="true"] {
+    border-color: #d97706;
+    background-color: #fffbeb;
+  }
   .field:focus {
     border-color: var(--color-play-blue);
     box-shadow: 0 0 0 4px rgb(59 130 246 / 0.16);
@@ -363,7 +367,6 @@ a:focus-visible {
   padding: 0.6rem 0.5rem 0.55rem;
   text-align: center;
   box-shadow: var(--shadow-card);
-  transition: opacity 160ms ease;
 }
 .seat-card[data-active="true"] {
   border-color: var(--color-play-green);
@@ -372,8 +375,9 @@ a:focus-visible {
     0 14px 26px -12px rgb(22 163 74 / 0.55);
 }
 .seat-card[data-folded="true"] {
-  opacity: 0.5;
-  filter: saturate(0.55);
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  color: #1e293b;
 }
 .seat-avatar {
   display: flex;

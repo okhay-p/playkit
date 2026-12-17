@@ -1,3 +1,4 @@
+import { HostStatus, JoinStatus } from "./join-status";
 import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { InvitationShare } from "./invitation-share";
@@ -21,6 +22,18 @@ import {
 import { type GameCommand, type Kind, type WordView } from "../games/engine";
 import { ScoreBoard, TournamentBoard, WordBoard } from "./game-tools";
 import { field, Modal, primary, secondary, Tag } from "./primitives";
+export function ToolHostStatus({ review }: { review: () => void }) {
+  const s = useToolPhones();
+  return s.host ? (
+    <HostStatus
+      warning={s.transportError}
+      connected={s.connected}
+      count={s.requests.length}
+      reconnect={reconnectToolPhones}
+      review={review}
+    />
+  ) : null;
+}
 export function ToolPhones({ kind, close }: { kind: Kind; close: () => void }) {
   const s = useToolPhones();
   const [error, setError] = useState(""),
@@ -39,15 +52,28 @@ export function ToolPhones({ kind, close }: { kind: Kind; close: () => void }) {
   }
   return (
     <Modal title="Invite players" close={close}>
-      {(error || s.error) && (
+      {(error || s.error || s.transportError) && (
         <p role="alert" className="mb-4 text-red-700">
-          {error || s.error}
+          {error || s.error || s.transportError}
         </p>
       )}
       <p className="mb-4 text-sm text-slate-500">
-        Keep the host open. Phones connect directly; restrictive networks may
-        need the same Wi-Fi or shared-device play. Each word-game player sees
-        only their own card.
+        Keep the host open. If phones cannot connect directly, try the same
+        Wi-Fi or share one device.{" "}
+        {kind === "scorekeeper" || kind === "tournament" ? (
+          <>
+            Approved phones can view{" "}
+            {kind === "scorekeeper"
+              ? "scores and rounds"
+              : "matches and standings"}
+            .{" "}
+            {s.host?.remoteEdits
+              ? "They can also record results."
+              : "Only the host can record results until you allow phone edits."}
+          </>
+        ) : (
+          "Each player sees only their own private card."
+        )}
       </p>
       {!s.host ? (
         <>
@@ -70,14 +96,14 @@ export function ToolPhones({ kind, close }: { kind: Kind; close: () => void }) {
             label="Game invitation"
             disabled={working}
           />
-          <div className="flex gap-2">
+          {!s.connected && (
             <button
               className={secondary}
               onClick={() => void work(reconnectToolPhones)}
             >
               Reconnect
             </button>
-          </div>
+          )}
           {(kind === "scorekeeper" || kind === "tournament") && (
             <label className="my-5 flex items-center gap-3 font-bold">
               <input
@@ -96,7 +122,9 @@ export function ToolPhones({ kind, close }: { kind: Kind; close: () => void }) {
           )}
           {s.requests.map((r) => (
             <div key={r.peer} className="mb-3 rounded-xl bg-blue-50 p-4">
-              <p className="mb-2 font-bold">{r.name}</p>
+              <p className="mb-2 font-bold">
+                {r.name} · {s.seats.find((p) => p.id === r.seat)?.name}
+              </p>
               <button
                 className={primary}
                 disabled={working}
@@ -159,7 +187,7 @@ export function ToolPhones({ kind, close }: { kind: Kind; close: () => void }) {
 export function ToolJoin() {
   const s = useToolPhones();
   const [name, setName] = useState(""),
-    [seat, setSeat] = useState(""),
+    [seat, setSeat] = useState<string>(),
     [error, setError] = useState("");
   const [invitation] = useState(() => {
     const p = new URLSearchParams(location.hash.slice(1)),
@@ -197,6 +225,10 @@ export function ToolJoin() {
   }
   const v = s.view,
     g = s.guest;
+  const selected = seat ?? g?.requestedSeat ?? "";
+  const selectedSeat = s.seats.some((p) => p.id === selected && !p.claimed)
+    ? selected
+    : "";
   const canClue = !!(
     v &&
     g?.seat &&
@@ -214,9 +246,9 @@ export function ToolJoin() {
       <h1 className="my-5 font-display text-4xl font-black">
         {v?.title || "Join your game."}
       </h1>
-      {(error || s.error) && (
+      {(error || s.error || s.transportError) && (
         <p role="alert" className="mb-4 rounded-xl bg-red-50 p-4 text-red-700">
-          {error || s.error}
+          {error || s.error || s.transportError}
         </p>
       )}
       {!g ? (
@@ -254,18 +286,21 @@ export function ToolJoin() {
       ) : (
         <>
           <section className="mb-5 rounded-2xl bg-blue-50 p-4">
-            <p role="status" className="font-bold">
-              {!g.seat
-                ? "Waiting for seat approval"
-                : s.connected
+            {!g.seat ? (
+              <JoinStatus phase={s.joinPhase} />
+            ) : (
+              <p role="status" className="font-bold">
+                {s.connected
                   ? "Connected to host"
                   : "Waiting for host · controls paused"}
-            </p>
+              </p>
+            )}
             {!g.seat && s.seats.length > 0 && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  requestToolSeat(seat);
+                  requestToolSeat(selectedSeat);
+                  setSeat(undefined);
                 }}
               >
                 <label className="block font-bold">
@@ -273,7 +308,7 @@ export function ToolJoin() {
                   <select
                     aria-label="Choose your player"
                     className={`${field} my-3`}
-                    value={seat}
+                    value={selectedSeat}
                     onChange={(e) => setSeat(e.target.value)}
                     required
                   >
@@ -286,7 +321,7 @@ export function ToolJoin() {
                     ))}
                   </select>
                 </label>
-                <button className={primary} disabled={!seat}>
+                <button className={primary} disabled={!selectedSeat}>
                   Request player
                 </button>
               </form>
@@ -294,15 +329,19 @@ export function ToolJoin() {
             <div className="mt-3 flex gap-2">
               <button
                 className={secondary}
-                onClick={() =>
-                  void reconnectToolPhones().catch((e) => setError(String(e)))
-                }
+                onClick={() => {
+                  setError("");
+                  void reconnectToolPhones().catch((e) => setError(String(e)));
+                }}
               >
-                Reconnect to host
+                {!g.seat && s.joinPhase.endsWith("timeout")
+                  ? "Retry request"
+                  : "Reconnect to host"}
               </button>
               <button
                 className={secondary}
                 onClick={() => {
+                  setSeat(undefined);
                   leaveToolPhone();
                   sessionStorage.removeItem("playkit-tools-invitation");
                 }}

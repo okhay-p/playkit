@@ -19,14 +19,28 @@ export function Raise({ core, close }: { core: Core; close: () => void }) {
   const stale = current?.revision !== revision;
   const [to, setTo] = useState(Math.min(a.minimum, a.maximum));
   const [error, setError] = useState("");
+  const minimum = Math.min(a.minimum, a.maximum);
+  const action = core.currentBet ? "raise" : "bet";
+  const [empty, setEmpty] = useState(false);
+  const invalid = empty
+    ? "Enter a chip amount"
+    : !Number.isSafeInteger(to)
+      ? "Enter a whole number of chips."
+      : to < minimum
+        ? `Minimum ${action} is ${number(minimum)}.`
+        : to > a.maximum
+          ? `Maximum ${action} is ${number(a.maximum)}.`
+          : "";
   return (
     <Modal
       title={`${a.player.name}: ${core.currentBet ? "raise" : "bet"}`}
       close={close}
     >
       <form
+        noValidate
         onSubmit={async (e) => {
           e.preventDefault();
+          if (invalid) return;
           try {
             await submit(
               {
@@ -48,17 +62,31 @@ export function Raise({ core, close }: { core: Core; close: () => void }) {
         <label className="block font-bold">
           Total bet on this street
           <NumberInput
+            aria-invalid={!!invalid}
+            aria-describedby={invalid ? "raise-error" : undefined}
             autoFocus
             className={`${field} mt-2`}
             inputMode="numeric"
             step={1}
-            min={Math.min(a.minimum, a.maximum)}
+            min={minimum}
             max={a.maximum}
             value={to}
-            onValueChange={setTo}
+            onValueChange={(value, blank) => {
+              setTo(value);
+              setEmpty(blank);
+            }}
             required
           />
         </label>
+        {invalid && (
+          <p
+            id="raise-error"
+            role="alert"
+            className="mt-2 font-bold text-red-700"
+          >
+            {invalid}
+          </p>
+        )}
         <p className="my-3 text-sm text-slate-500">
           Add {number(Math.max(0, to - a.player.streetBet))} chips.{" "}
           {a.maximum < a.minimum
@@ -79,20 +107,27 @@ export function Raise({ core, close }: { core: Core; close: () => void }) {
           <button
             type="button"
             className={secondary}
-            onClick={() => setTo(Math.min(a.minimum, a.maximum))}
+            onClick={() => {
+              setEmpty(false);
+              setTo(minimum);
+            }}
           >
             Minimum
           </button>
           <button
             type="button"
             className={secondary}
-            onClick={() => setTo(a.maximum)}
+            onClick={() => {
+              setEmpty(false);
+              setTo(a.maximum);
+            }}
           >
             All-in
           </button>
         </div>
         <button className={`${primary} w-full`} disabled={busy || stale}>
-          Record {core.currentBet ? "raise" : "bet"} to {number(to)}
+          {to === a.maximum ? "Confirm all-in" : `Record ${action}`} to{" "}
+          {number(to)}
         </button>
       </form>
     </Modal>

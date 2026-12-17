@@ -26,7 +26,7 @@ async function setup(page: Page, stacks?: number[]) {
 }
 async function act(page: Page, name: string | RegExp) {
   await page.getByRole("button", { name, exact: true }).click();
-  await confirm(page);
+  if (name !== "Check") await confirm(page);
 }
 async function checkStreet(page: Page) {
   for (let i = 0; i < 4; i++) await act(page, "Check");
@@ -567,4 +567,121 @@ test("number fields do not keep a leading zero when retyped", async ({
   await small.fill("");
   await page.getByRole("button", { name: "Create table", exact: true }).click();
   await expect(page).toHaveURL(/poker\/new/);
+});
+
+test("validates raises inline, keeps folded seats legible and undoes a one-tap check", async ({
+  page,
+}) => {
+  await setup(page);
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  if (page.viewportSize()!.width < 640) {
+    const felt = await page.locator(".poker-surface").boundingBox();
+    expect((await button("Call 10").boundingBox())!.y).toBeLessThan(felt!.y);
+  }
+  await button("Raise").click();
+  const amount = page.getByLabel("Total bet on this street");
+  await amount.fill("");
+  await expect(page.getByRole("alert")).toHaveText("Enter a chip amount");
+  await amount.fill("0");
+  await expect(page.getByRole("alert")).toHaveText("Minimum raise is 20.");
+  await amount.fill("19");
+  await button("Record raise to 19").click();
+  await expect(page.getByRole("alert")).toHaveText("Minimum raise is 20.");
+  await amount.fill("1001");
+  await expect(page.getByRole("alert")).toHaveText("Maximum raise is 1,000.");
+  await amount.fill("20.5");
+  await expect(page.getByRole("alert")).toContainText("whole number");
+  await button("All-in").click();
+  await expect(button("Confirm all-in to 1,000")).toBeEnabled();
+  await amount.fill("20");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await button("Close dialog").click();
+  await act(page, "Fold");
+  const folded = page.locator(".seat-card").filter({ hasText: "Casey" });
+  await expect(folded.getByText("Folded", { exact: true })).toBeVisible();
+  await expect(folded).toHaveCSS("opacity", "1");
+  await act(page, "Call 10");
+  await act(page, "Call 5");
+  await button("Check").click();
+  await expect(page.getByText("Deal flop next")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await button("↶ Undo last change").click();
+  await confirm(page);
+  await expect(button("Check")).toBeEnabled();
+});
+
+test("typing and tabbing saves five board cards and updates showdown guidance", async ({
+  page,
+}) => {
+  await setup(page);
+  for (let i = 0; i < 4; i++) await act(page, /All-in ·/);
+  for (const street of ["Flop", "Turn", "River"]) {
+    await expect(
+      page.getByText(`Deal ${street.toLowerCase()} next`),
+    ).toBeVisible();
+    await page.getByRole("button", { name: `${street} dealt` }).click();
+  }
+  await expect(page.getByText("Showdown next")).toBeVisible();
+  await expect(page.getByText("0 of 5 board cards")).toBeVisible();
+  await page.getByRole("button", { name: "Enter cards", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 2000));
+  for (const [i, card] of ["as", "10d", "3c", "4s", "5h"].entries()) {
+    const slot = page.getByLabel(`Community card ${i + 1}`);
+    await expect(slot).toBeFocused();
+    await expect(slot).toHaveAttribute("data-missing", "true");
+    await page.keyboard.type(card);
+    if (i === 0) {
+      await expect(page.getByLabel("Community card 2")).toBeFocused();
+      await page.clock.fastForward(400);
+      await page.keyboard.press("Tab");
+      await expect(page.getByLabel("Community card 3")).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
+    } else await page.keyboard.press("Tab");
+    await expect(dialog.getByText(`${i + 1} of 5 board cards`)).toBeVisible();
+  }
+  await expect(page.getByLabel("Alex card 1")).toBeFocused();
+  await expect(dialog.getByText("0 of 2 hole cards")).toHaveCount(4);
+  await page.keyboard.type("as");
+  await expect(dialog.getByText(/already entered/)).toBeVisible();
+  await expect(page.getByLabel("Alex card 1")).toBeFocused();
+  await page.getByLabel("Alex card 1").fill("ah");
+  await expect(page.getByLabel("Alex card 2")).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.getByLabel("Alex card 1")).toBeFocused();
+  await page.getByLabel("Casey card 2").focus();
+  await page.keyboard.type("kc");
+  const save = page.getByRole("button", { name: "Save showdown cards" });
+  await page.keyboard.press("Tab");
+  await expect(save).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.getByLabel("Casey card 2")).toBeFocused();
+  await page.keyboard.type("kd");
+  await expect(save).toBeFocused();
+  await page.clock.fastForward(400);
+  await page.keyboard.press("Tab");
+  await expect(save).not.toBeFocused();
+  await page.clock.resume();
+  await page.getByRole("button", { name: "Save showdown cards" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect((await saved(page)).core.board).toEqual([
+    "As",
+    "Td",
+    "3c",
+    "4s",
+    "5h",
+  ]);
+  await expect(page.getByText(/missing hole cards.*Alex/)).toBeVisible();
+  await page.getByRole("button", { name: "Enter cards", exact: true }).click();
+  const muck = dialog.getByRole("checkbox");
+  for (const i of [1, 2, 3]) {
+    await muck.nth(i).press("Space");
+    await expect(muck.nth(i)).toBeChecked();
+  }
+  await expect(muck.first()).toBeDisabled();
+  await page.getByRole("button", { name: "Save showdown cards" }).click();
+  await expect(page.getByText("Enter both hole cards for Alex.")).toBeVisible();
+  await expect(page.getByText(/or muck the hand for Alex/)).toHaveCount(0);
 });

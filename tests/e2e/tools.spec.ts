@@ -425,3 +425,155 @@ test("word-game phone gets only its own card and can finish only its own clue", 
     await phone.context.close();
   }
 });
+
+test("home identifies the five phone-enabled tools and shared-only clock", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByText("Joined phones", { exact: true })).toHaveCount(5);
+  await expect(
+    page
+      .locator("section")
+      .filter({ has: page.getByRole("link", { name: /Open chess clock/ }) })
+      .getByText("Shared device only"),
+  ).toBeVisible();
+});
+
+for (const [path, title, recovery, view] of [
+  [
+    "/scorekeeper",
+    "Scorekeeper",
+    "Scores and rounds restored.",
+    "scores and rounds",
+  ],
+  [
+    "/tournament",
+    "Tournament manager",
+    "Matches and standings restored.",
+    "matches and standings",
+  ],
+  [
+    "/undercover",
+    "Undercover",
+    "Private cards stay hidden",
+    "only their own private card",
+  ],
+  [
+    "/imposter",
+    "Imposter",
+    "Private cards stay hidden",
+    "only their own private card",
+  ],
+]) {
+  test(`${title} recovery and invite describe this game`, async ({ page }) => {
+    await start(page, path, title);
+    await expect(page.getByRole("button", { name: "Invite" })).toBeVisible();
+    await page.reload();
+    await expect(page.getByText(recovery)).toBeVisible();
+    await page.getByRole("button", { name: "Invite" }).click();
+    await expect(page.getByRole("dialog")).toContainText(view);
+    if (path === "/scorekeeper" || path === "/tournament") {
+      await expect(page.getByRole("dialog")).toContainText(
+        "Only the host can record results",
+      );
+      await expect(page.getByText(/private card/i)).toHaveCount(0);
+    }
+  });
+}
+
+test("pending requests survive host and guest reloads without taking over another tab", async ({
+  page: host,
+  context,
+}) => {
+  await start(host, "/scorekeeper", "Scorekeeper");
+  const link = await openJoining(host);
+  await host.getByRole("button", { name: "Close dialog" }).click();
+  await expect(host.getByRole("dialog")).toHaveCount(0);
+  await expect(host.getByText("Joining open", { exact: true })).toBeVisible();
+  await context.addInitScript(() =>
+    Object.defineProperty(navigator, "locks", { value: undefined }),
+  );
+  const guests: Page[] = [];
+  for (const player of ["Alex", "Jordan"]) {
+    const guest = await context.newPage();
+    guests.push(guest);
+    await guest.goto(link);
+    await guest.getByLabel("Your name").fill(player);
+    await guest.getByRole("button", { name: "Join game" }).click();
+    const picker = guest.getByLabel("Choose your player");
+    await expect(picker).toBeVisible({ timeout: 35000 });
+    await picker.selectOption({ label: "Alex" });
+    await guest.getByRole("button", { name: "Request player" }).click();
+    await expect(
+      guest.getByText("Request delivered", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      guest.getByText("Waiting for host", { exact: true }),
+    ).toBeVisible();
+    await guest.reload();
+    await expect(
+      guest.getByText("Request delivered", { exact: true }),
+    ).toBeVisible({ timeout: 35000 });
+  }
+  await host.reload();
+  await host
+    .getByRole("button", { name: "Review 2 seat requests" })
+    .click({ timeout: 35000 });
+  const [first, second] = guests;
+  await host.getByRole("button", { name: "Approve Alex" }).click();
+  await expect(first.getByText("Connected to host")).toBeVisible();
+  await expect(second.getByText(/seat was taken/)).toBeVisible();
+  await expect(second.getByLabel("Choose your player")).toHaveValue("");
+  await expect(
+    host.getByRole("button", { name: "Approve Jordan" }),
+  ).toHaveCount(0);
+  await second.route(
+    "**/rooms/*/ice",
+    (route) =>
+      route.fulfill({ status: 503, json: { error: "Startup unavailable" } }),
+    { times: 1 },
+  );
+  await second.reload();
+  await expect(second.getByRole("alert")).toHaveText("Startup unavailable");
+  await second.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(second.getByLabel("Choose your player")).toHaveValue("");
+  await expect(second.getByRole("alert")).toHaveCount(0);
+  await second
+    .getByLabel("Choose your player")
+    .selectOption({ label: "Jordan" });
+  await second.getByRole("button", { name: "Request player" }).click();
+  await host.getByRole("button", { name: "Approve Jordan" }).click();
+  await expect(second.getByText("Connected to host")).toBeVisible();
+  const duplicate = await Promise.all([
+    context.waitForEvent("page"),
+    second.evaluate(() => {
+      window.open(location.href, "_blank");
+    }),
+  ]).then(([page]) => page);
+  await expect(
+    duplicate.getByRole("button", { name: "Join game" }),
+  ).toBeEnabled();
+  await duplicate.getByLabel("Your name").fill("Third");
+  await duplicate.getByRole("button", { name: "Join game" }).click();
+  await expect(duplicate.getByLabel("Choose your player")).toBeVisible();
+  const ids = await Promise.all(
+    [first, second, duplicate].map((page) =>
+      page.evaluate(
+        () =>
+          JSON.parse(
+            sessionStorage.getItem("playkit-tools-guest") ??
+              localStorage.getItem("playkit-tools-guest")!,
+          ).peer,
+      ),
+    ),
+  );
+  expect(new Set(ids).size).toBe(3);
+  for (const guest of guests)
+    await expect(guest.getByText("Connected to host")).toBeVisible();
+  await first.goto("about:blank");
+  await host.getByRole("button", { name: "Disconnect Alex" }).click();
+  await first.goto("/tools/join");
+  await expect(first.getByText(/host disconnected your seat/)).toBeVisible();
+  await expect(first.getByLabel("Choose your player")).toHaveValue("");
+  await expect(second.getByText("Connected to host")).toBeVisible();
+});
