@@ -7,9 +7,15 @@ import {
   Link,
   Outlet,
   RouterProvider,
+  useRouterState,
 } from "@tanstack/react-router";
 import { registerSW } from "virtual:pwa-register";
-import { clearSession, loadSession, resumeSession } from "./storage/session";
+import {
+  sessionStore,
+  clearSession,
+  loadSession,
+  resumeSession,
+} from "./storage/session";
 import { Modal, primary, secondary, Tag } from "./ui/primitives";
 import { useWakeLock } from "./ui/use-wake-lock";
 import { initializeSync, useSync } from "./sync/controller";
@@ -82,8 +88,16 @@ function Root() {
       delete document.documentElement.dataset.input;
     };
   }, []);
+  const pokerRoute = useRouterState({
+    select: (s) =>
+      ["/join", "/poker", "/poker/new"].includes(s.location.pathname),
+  });
   useEffect(() => {
-    void loadSession().then(initializeSync);
+    void loadSession().then(() => {
+      if (sessionStore.getSnapshot().ready) return initializeSync(pokerRoute);
+    });
+  }, [pokerRoute]);
+  useEffect(() => {
     void loadTool("undercover");
     void loadTool("imposter");
     const sync = () => setOnline(navigator.onLine);
@@ -310,7 +324,10 @@ function Home() {
             <div className={`tile mb-5 ${accents.green}`} aria-hidden="true">
               ♠
             </div>
-            <Tag tone="green">No-limit Texas Hold’em</Tag>
+            <div className="flex flex-wrap gap-2">
+              <Tag tone="green">No-limit Texas Hold’em</Tag>
+              <Tag tone="blue">Joined phones</Tag>
+            </div>
             <h2 className="mt-3 font-display text-3xl font-extrabold tracking-tight">
               A seat for everyone.
             </h2>
@@ -348,7 +365,10 @@ function Home() {
             <div className={`tile mb-5 ${accents.blue}`} aria-hidden="true">
               ♞
             </div>
-            <Tag tone="blue">Shared chess clock</Tag>
+            <div className="flex flex-wrap gap-2">
+              <Tag tone="blue">Shared chess clock</Tag>
+              <Tag>Shared device only</Tag>
+            </div>
             <h2 className="mt-3 font-display text-3xl font-extrabold tracking-tight">
               Every second counts.
             </h2>
@@ -401,7 +421,7 @@ function Home() {
               {icon}
             </div>
             <div>
-              <Tag>Shared device · offline</Tag>
+              <Tag tone="blue">Joined phones</Tag>
             </div>
             <h2 className="mt-3 font-display text-2xl font-extrabold tracking-tight">
               {name}

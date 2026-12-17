@@ -32,7 +32,7 @@ import {
   withoutLeadingZeros,
 } from "./primitives";
 import { restoreToolHost, suspendToolPhones } from "../games/phones";
-import { ToolPhones } from "./tool-phones";
+import { ToolPhones, ToolHostStatus } from "./tool-phones";
 import {
   wordCategories,
   maxCustomBytes,
@@ -980,9 +980,14 @@ export function GameTool({ kind }: { kind: Kind }) {
           )}
         </div>
       )}
+      {g && <ToolHostStatus review={() => setPhones(true)} />}
       {state.recovered && g && (
         <p role="status" className="mb-4 text-sm text-slate-500">
-          Your saved game is here. Private cards stay hidden until revealed.
+          {kind === "scorekeeper"
+            ? "Scores and rounds restored."
+            : kind === "tournament"
+              ? "Matches and standings restored."
+              : "Your saved game is here. Private cards stay hidden until revealed."}
         </p>
       )}
       {!state.ready ? (

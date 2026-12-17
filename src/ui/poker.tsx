@@ -7,7 +7,7 @@ import { clearSession, resumeSession } from "../storage/session";
 import { useSession } from "./use-session";
 import { Modal, number, primary, secondary, Tag } from "./primitives";
 import { Raise } from "./raise";
-import { BoardCards, Cards } from "./cards";
+import { BoardCards, Cards, ShowdownProgress } from "./cards";
 import { submit, useSync } from "../sync/controller";
 import { Phones, PhoneStatus } from "./phones";
 import { Manage } from "./manage";
@@ -35,6 +35,7 @@ export function Table() {
       return false;
     }
   }
+  if (!current && sync.role === "guest") return <PhoneStatus />;
   if (!current)
     return (
       <div className="py-16 text-center">
@@ -59,6 +60,18 @@ export function Table() {
     ]?.id;
   const actions = legalActions(c);
   const between = c.phase === "between" || c.phase === "settled";
+  const nextStreet =
+    c.phase === "awaiting"
+      ? `Deal ${STREETS[c.street + 1].toLowerCase()} next`
+      : c.phase === "showdown"
+        ? "Showdown next"
+        : null;
+  const highlightedStreet =
+    c.phase === "awaiting"
+      ? c.street + 1
+      : c.phase === "betting"
+        ? c.street
+        : STREETS.length;
   const disabled =
     busy ||
     recoveryPending ||
@@ -70,6 +83,13 @@ export function Table() {
       .join(", ");
   const record = (kind: "fold" | "check" | "call" | "all-in") => {
     if (!actions) return;
+    if (kind === "check") {
+      void send(
+        { type: "action", playerId: actions.player.id, kind },
+        current.revision,
+      );
+      return;
+    }
     const verb =
       kind === "call"
         ? `call ${number(actions.call)}`
@@ -132,7 +152,7 @@ export function Table() {
           </button>
         </div>
       </div>
-      <PhoneStatus />
+      <PhoneStatus review={() => setPanel("phones")} />
       {recoveryPending && hostControls && (
         <section className="mb-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-blue-200 bg-blue-50 p-5">
           <div>
@@ -200,11 +220,13 @@ export function Table() {
                 {number(between ? (c.lastResult?.total ?? 0) : potTotal(c))}
               </span>
               <span className="mt-1 text-sm font-medium text-green-800">
-                {between ? "Between hands" : STREETS[c.street]}
+                {between
+                  ? "Between hands"
+                  : (nextStreet ??
+                    (c.phase === "preview"
+                      ? "Payout preview"
+                      : STREETS[c.street]))}
               </span>
-              {c.phase === "showdown" || c.phase === "preview" ? (
-                <Tag tone="yellow">Showdown</Tag>
-              ) : null}
             </div>
             {c.players.map((p, i) => {
               const angle = -Math.PI / 2 + (i * 2 * Math.PI) / c.players.length;
@@ -249,7 +271,9 @@ export function Table() {
                             : "ACTING"}
                         </span>
                       ) : !between && p.status === "folded" ? (
-                        "FOLDED"
+                        <span className="rounded-full bg-slate-700 px-1.5 py-0.5 text-white">
+                          Folded
+                        </span>
                       ) : !between && p.status === "active" && p.stack === 0 ? (
                         "ALL-IN"
                       ) : p.stack === 0 ? (
@@ -274,9 +298,9 @@ export function Table() {
                 key={s}
                 className="street-step"
                 data-state={
-                  !between && i === c.street
+                  !between && i === highlightedStreet
                     ? "now"
-                    : !between && i < c.street
+                    : !between && i < highlightedStreet
                       ? "done"
                       : "idle"
                 }
@@ -286,8 +310,8 @@ export function Table() {
             ))}
           </div>
         </section>
-        <aside className="order-1 space-y-4 lg:order-2">
-          <section className="surface relative overflow-hidden p-5 pt-6">
+        <aside className="contents lg:order-2 lg:block lg:space-y-4">
+          <section className="surface relative order-1 overflow-hidden p-5 pt-6">
             <span
               aria-hidden="true"
               className="absolute inset-x-0 top-0 h-1.5 bg-[linear-gradient(90deg,#22c55e,#3b82f6_55%,#fbbf24)]"
@@ -461,6 +485,7 @@ export function Table() {
                 >
                   Enter cards
                 </button>
+                <ShowdownProgress core={c} />
                 <button
                   className={`${secondary} mt-3 w-full`}
                   disabled={disabled || !hostControls}
@@ -472,7 +497,7 @@ export function Table() {
             )}
             {hostControls && current.undo.length > 0 && (
               <button
-                className="mt-5 w-full text-sm font-bold text-slate-500 hover:text-play-blue disabled:opacity-40"
+                className={`${secondary} mt-3 w-full text-play-blue`}
                 disabled={disabled}
                 onClick={() =>
                   setConfirm({
@@ -487,7 +512,7 @@ export function Table() {
             )}
           </section>
           {c.refunds.length > 0 && (
-            <section className="rounded-2xl bg-yellow-50 p-4 text-sm text-yellow-900">
+            <section className="order-1 rounded-2xl bg-yellow-50 p-4 text-sm text-yellow-900">
               {c.refunds.map((r, i) => (
                 <p key={i}>
                   {names([r.playerId])}: {number(r.amount)} uncalled chips
@@ -497,7 +522,7 @@ export function Table() {
             </section>
           )}
           {c.phase === "preview" && c.preview && (
-            <section className="rounded-3xl border border-blue-200 bg-blue-50 p-5">
+            <section className="order-1 rounded-3xl border border-blue-200 bg-blue-50 p-5">
               <h2 className="font-display text-xl font-extrabold">
                 Review the payout
               </h2>
@@ -521,14 +546,14 @@ export function Table() {
             </section>
           )}
           {c.phase === "settled" && c.lastResult && (
-            <section className="rounded-3xl border border-green-100 bg-green-50 p-5">
+            <section className="order-1 rounded-3xl border border-green-100 bg-green-50 p-5">
               <h2 className="font-display text-xl font-extrabold">
                 Chips settled ✓
               </h2>
               <Payout core={c} />
             </section>
           )}
-          <section className="surface p-5">
+          <section className="surface order-3 p-5">
             <div className="mb-3 flex items-center justify-between">
               <h2 className="font-bold">Latest at the table</h2>
               <span className="text-play-yellow" aria-hidden="true">

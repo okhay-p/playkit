@@ -60,6 +60,7 @@ type Options<W> = {
   message: (peer: string, message: W) => Promise<void> | void;
   parse?: (value: unknown) => W;
   close: (peer: string) => void;
+  peerError: (peer: string, reason: string) => void;
   status: (connected: boolean, error?: string, expired?: boolean) => void;
 };
 export class PeerTransport<W = Wire> {
@@ -92,11 +93,13 @@ export class PeerTransport<W = Wire> {
       await this.refreshIce();
       if (!this.stopped) this.connect();
     } catch (error) {
+      // The online listener retries startup. Keep failures in the status
+      // channel so a successful reconnect clears the only alert.
+      if (this.stopped) return;
       this.options.status(
         false,
         error instanceof Error ? error.message : "Could not connect.",
       );
-      throw error;
     }
   }
   private async refreshIce() {
@@ -150,7 +153,7 @@ export class PeerTransport<W = Wire> {
   private connect() {
     if (this.stopped || !navigator.onLine) return;
     if (Date.now() - this.iceFetchedAt > 50 * 60 * 1000) {
-      void this.start().catch(() => {});
+      void this.start();
       return;
     }
     const url = new URL(`${this.options.endpoint}/rooms/${this.options.room}`);
@@ -172,23 +175,31 @@ export class PeerTransport<W = Wire> {
         .then(async () => {
           if (this.stopped || this.ws !== ws) return;
           const data = signalingMessage.parse(JSON.parse(event.data));
-          if (data.type === "ready") {
-            this.attempts = 0;
-            this.options.status(true);
-          } else if (data.type === "peer" && this.options.role === "host")
-            await this.offer(data.peer);
-          else if (data.type === "left") this.drop(data.peer);
-          else if (data.type === "host-offline") {
-            for (const id of this.peers.keys()) this.drop(id);
-            this.options.status(false);
-          } else if (data.type === "signal") await this.receiveSignal(data);
+          try {
+            if (data.type === "ready") {
+              this.attempts = 0;
+              this.options.status(true);
+            } else if (data.type === "peer" && this.options.role === "host")
+              await this.offer(data.peer);
+            else if (data.type === "left") this.drop(data.peer);
+            else if (data.type === "host-offline") {
+              for (const id of this.peers.keys()) this.drop(id);
+              this.options.status(false);
+            } else if (data.type === "signal") await this.receiveSignal(data);
+          } catch {
+            if (this.stopped || this.ws !== ws) return;
+            if (data.type === "peer" || data.type === "signal")
+              this.failPeer(
+                data.type === "peer" ? data.peer : data.from,
+                this.options.role === "host"
+                  ? "Connection negotiation failed. Ask the joining phone to retry."
+                  : "Connection negotiation failed. Reconnect to try again.",
+              );
+          }
         })
-        .catch(() =>
-          this.options.status(
-            false,
-            "Connection negotiation failed. Reconnect to try again.",
-          ),
-        );
+        .catch(() => {
+          if (this.ws === ws) ws.close();
+        });
     };
     ws.onclose = (event) => {
       if (this.stopped || this.ws !== ws) return;
@@ -207,6 +218,10 @@ export class PeerTransport<W = Wire> {
     ws.onerror = () => {
       if (!this.stopped) this.options.status(false);
     };
+  }
+  private failPeer(id: string, reason: string) {
+    this.drop(id);
+    this.options.peerError(id, reason);
   }
   private signal(data: Signal) {
     if (this.ws?.readyState === WebSocket.OPEN)
@@ -240,10 +255,11 @@ export class PeerTransport<W = Wire> {
         (peer.channel?.readyState !== "open" ||
           (this.options.role === "guest" && !peer.received))
       ) {
-        this.drop(id);
-        this.options.status(
-          false,
-          "Phones could not connect directly. Try the same Wi-Fi, reconnect, or use the shared device.",
+        this.failPeer(
+          id,
+          this.options.role === "host"
+            ? "Could not connect directly. Ask the joining phone to retry on the same Wi-Fi."
+            : "Phones could not connect directly. Try the same Wi-Fi, reconnect, or use the shared device.",
         );
       }
     }, 30_000);
@@ -271,8 +287,13 @@ export class PeerTransport<W = Wire> {
         peer.suspended = true;
         this.options.close(id);
         // Reopen signaling to trigger a fresh connection; never submit offline actions.
-        if (this.options.role === "guest" && pc.connectionState === "failed")
-          this.ws?.close();
+        if (pc.connectionState === "failed") {
+          this.options.peerError(
+            id,
+            "The direct connection failed. Retry from the joining phone.",
+          );
+          if (this.options.role === "guest") this.ws?.close();
+        }
       }
     };
     pc.ondatachannel = (event) => this.bind(id, peer, event.channel);
@@ -347,6 +368,7 @@ export class PeerTransport<W = Wire> {
     channel.onmessage = (event) => {
       queue = queue
         .then(async () => {
+          if (peer.closed) return;
           if (typeof event.data !== "string" || event.data.length > 50_000)
             throw new Error("Invalid peer message.");
           const chunk = chunkSchema.parse(JSON.parse(event.data));
@@ -378,8 +400,8 @@ export class PeerTransport<W = Wire> {
           }
         })
         .catch(() => {
-          this.drop(id);
-          this.options.status(false, "An invalid phone message was rejected.");
+          if (peer.closed) return;
+          this.failPeer(id, "An invalid phone message was rejected.");
         });
     };
     // A remotely created channel can already be open when datachannel fires.
@@ -393,8 +415,8 @@ export class PeerTransport<W = Wire> {
     if (!peer?.channel || peer.channel.readyState !== "open") return;
     const text = JSON.stringify(message);
     if (text.length > 8_400_000) {
-      this.options.status(
-        false,
+      this.options.peerError(
+        id,
         "This table history is too large to synchronize.",
       );
       return;

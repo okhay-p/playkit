@@ -28,7 +28,7 @@ export function NumberInput({
   ...props
 }: Omit<ComponentProps<"input">, "value" | "onChange" | "type"> & {
   value: number;
-  onValueChange: (value: number) => void;
+  onValueChange: (value: number, empty: boolean) => void;
 }) {
   const [text, setText] = useState(String(value));
   // Buttons such as Minimum and All-in change the value from outside the field.
@@ -41,7 +41,7 @@ export function NumberInput({
       onChange={(event) => {
         const next = withoutLeadingZeros(event.target.value);
         setText(next);
-        onValueChange(parseNumber(next));
+        onValueChange(parseNumber(next), next === "");
       }}
     />
   );

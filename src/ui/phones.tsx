@@ -1,3 +1,4 @@
+import { HostStatus, JoinStatus } from "./join-status";
 import { useState } from "react";
 import {
   approvePhone,
@@ -33,9 +34,9 @@ export function Phones({ close }: { close: () => void }) {
   }
   return (
     <Modal title="Invite players" close={close}>
-      {error || sync.error ? (
+      {error || sync.error || sync.transportError ? (
         <p role="alert" className="mb-4 text-red-700">
-          {error || sync.error}
+          {error || sync.error || sync.transportError}
         </p>
       ) : null}
       <p className="mb-4 text-sm text-slate-500">
@@ -91,14 +92,12 @@ export function Phones({ close }: { close: () => void }) {
                 <li key={request.peer} className="rounded-xl bg-blue-50 p-3">
                   <p className="font-bold">{request.name}</p>
                   <p className="mb-2 text-sm text-slate-500">
-                    {request.seat
-                      ? (sync.seats.find((s) => s.id === request.seat)?.name ??
-                        "Seat requested")
-                      : "Choosing a seat…"}
+                    {sync.seats.find((s) => s.id === request.seat)?.name ??
+                      "Seat requested"}
                   </p>
                   <button
                     className={primary}
-                    disabled={working || !request.seat}
+                    disabled={working}
                     onClick={() =>
                       void perform(() => approvePhone(request.peer))
                     }
@@ -174,9 +173,13 @@ export function Phones({ close }: { close: () => void }) {
     </Modal>
   );
 }
-export function PhoneStatus() {
+export function PhoneStatus({ review }: { review?: () => void }) {
   const sync = useSync();
-  const [seat, setSeat] = useState(sync.guest?.requestedSeat ?? "");
+  const [choice, setSeat] = useState<string>();
+  const selected = choice ?? sync.guest?.requestedSeat ?? "";
+  const seat = sync.seats.some((s) => s.id === selected && !s.claimed)
+    ? selected
+    : "";
   const [name, setName] = useState(
     sync.guest?.name === "Guest" && !sync.guest.requestedSeat
       ? ""
@@ -184,25 +187,37 @@ export function PhoneStatus() {
   );
   const [requesting, setRequesting] = useState(false);
   const [error, setError] = useState("");
+  if (sync.host && review)
+    return (
+      <HostStatus
+        warning={sync.transportError}
+        connected={sync.connected}
+        count={sync.requests.length}
+        reconnect={reconnectPhones}
+        review={review}
+      />
+    );
   if (sync.role !== "guest") return null;
   return (
     <section className="mb-5 rounded-2xl border border-blue-200 bg-blue-50 p-4">
-      <p role="status" className="font-bold">
-        {!sync.connected
-          ? "Waiting for host"
-          : !sync.seat
-            ? "Waiting for seat approval"
+      {!sync.seat ? (
+        <JoinStatus phase={sync.joinPhase} />
+      ) : (
+        <p role="status" className="font-bold">
+          {!sync.connected
+            ? "Waiting for host"
             : sync.paused
               ? "Host is reviewing the recovered table"
               : `Your seat: ${sync.current?.core.players.find((p) => p.id === sync.seat)?.name ?? "Player"}`}
-      </p>
+        </p>
+      )}
       <p className="mt-1 text-sm text-slate-600">
         {sync.notice ||
           "The host manages dealing, cards, corrections, and payouts."}
       </p>
-      {(sync.error || error) && (
+      {(sync.error || sync.transportError || error) && (
         <p role="alert" className="mt-2 text-red-700">
-          {error || sync.error}
+          {error || sync.error || sync.transportError}
         </p>
       )}
       {!sync.seat && sync.seats.length > 0 ? (
@@ -213,6 +228,7 @@ export function PhoneStatus() {
             setError("");
             try {
               await requestSeat(seat, name);
+              setSeat(undefined);
             } catch (err) {
               setError(
                 err instanceof Error ? err.message : "Could not request seat.",
@@ -267,6 +283,7 @@ export function PhoneStatus() {
           className={secondary}
           onClick={async () => {
             try {
+              setError("");
               await reconnectPhones();
             } catch (err) {
               setError(
@@ -275,7 +292,9 @@ export function PhoneStatus() {
             }
           }}
         >
-          Reconnect to host
+          {!sync.seat && sync.joinPhase.endsWith("timeout")
+            ? "Retry request"
+            : "Reconnect to host"}
         </button>
         <button className={secondary} onClick={() => void leavePhone()}>
           Leave table

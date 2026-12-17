@@ -1,3 +1,9 @@
+import {
+  seatTaken,
+  seatRevoked,
+  JoinProgress,
+  type JoinPhase,
+} from "../sync/join-progress";
 import { useSyncExternalStore } from "react";
 import { createId } from "../id";
 import { restoreSession } from "../poker/engine";
@@ -11,6 +17,7 @@ import {
   eraseHost,
   publicSnapshot,
   readGuest,
+  pokerOwner,
   readHost,
   saveGuest,
   saveHost,
@@ -23,9 +30,10 @@ type Request = {
   peer: string;
   name: string;
   credential: string;
-  seat?: string;
+  seat: string;
 };
 type State = {
+  joinPhase: JoinPhase;
   ready: boolean;
   role: "host" | "guest" | null;
   host: HostConfig | null;
@@ -38,10 +46,12 @@ type State = {
   seats: { id: string; name: string; claimed: boolean }[];
   paused: boolean;
   busy: boolean;
+  transportError: string | null;
   error: string | null;
   notice: string;
 };
 let state: State = {
+  joinPhase: "connecting",
   ready: false,
   role: null,
   host: null,
@@ -52,6 +62,7 @@ let state: State = {
   current: null,
   seat: null,
   seats: [],
+  transportError: null,
   paused: true,
   busy: false,
   error: null,
@@ -78,6 +89,7 @@ export const signalingEndpoint = () =>
     /\/$/,
     "",
   );
+const progress = new JoinProgress((joinPhase) => publish({ joinPhase }));
 let transport: PeerTransport | undefined;
 let init: Promise<void> | undefined;
 let unsubscribe: (() => void) | undefined;
@@ -98,8 +110,13 @@ function hostMutation<T>(operation: () => Promise<T>): Promise<T> {
   );
   return next;
 }
-export function initializeSync() {
+export function initializeSync(pokerRoute: boolean) {
   if (init) return init;
+  if (!pokerRoute) {
+    publish({ ready: true });
+    return;
+  }
+  publish({ ready: false });
   init = (async () => {
     try {
       const host = await readHost(),
@@ -112,7 +129,19 @@ export function initializeSync() {
       ) {
         publish({ host, role: "host" });
         await connectHost();
-      } else if (guest && !local) {
+      } else if (
+        guest &&
+        !local &&
+        (!location.hash || location.hash.startsWith("#" + guest.room + "."))
+      ) {
+        if (!(await pokerOwner.acquire(guest.peer, false, detachGuest))) {
+          if (!location.hash && location.pathname === "/join")
+            await joinPhone(
+              { room: guest.room, invitation: guest.invitation },
+              "Guest",
+            );
+          return;
+        }
         publish({
           guest,
           role: "guest",
@@ -175,22 +204,15 @@ export async function enableJoining() {
 function welcome(peer: string) {
   const c = sessionStore.getSnapshot().current;
   if (!c || !state.host) return;
-  publish({
-    seats: c.core.players.map((p) => ({
-      id: p.id,
-      name: p.name,
-      claimed: state.host!.associations.some((a) => a.seat === p.id),
-    })),
-  });
-  transport?.send(peer, {
-    type: "welcome",
-    version: 1,
-    seats: c.core.players.map((p) => ({
-      id: p.id,
-      name: p.name,
-      claimed: state.host!.associations.some((a) => a.seat === p.id),
-    })),
-  });
+  const { associations } = state.host;
+  if (associations.some((a) => a.peer === peer)) return;
+  const seats = c.core.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    claimed: associations.some((a) => a.seat === p.id),
+  }));
+  publish({ seats });
+  transport?.send(peer, { type: "welcome", version: 1, seats });
 }
 function sendSnapshot(peer: string) {
   const local = sessionStore.getSnapshot();
@@ -212,19 +234,29 @@ async function connectHost() {
   const host = state.host!;
   transport?.stop();
   unsubscribe?.();
-  publish({ peers: [], requests: [] });
-  const authenticated = new Set<string>();
+  publish({ connected: false, peers: [], requests: [] });
+  let failedPeer: string | undefined;
+  const authenticated = new Map<string, Omit<Request, "seat">>();
   transport = new PeerTransport({
     endpoint: host.endpoint,
     room: host.room,
     secret: host.hostSecret,
     role: "host",
     peer: host.peer,
+    peerError: (peer, reason) => {
+      failedPeer = peer;
+      publish({ transportError: "Phone " + peer.slice(0, 6) + ": " + reason });
+    },
     status: (connected, error, expired) => {
-      publish({ connected, ...(error ? { error } : {}) });
+      publish({ connected, transportError: error ?? null });
       if (expired) void disableJoining(false);
     },
-    open: () => {},
+    open: (peer) => {
+      if (failedPeer === peer) {
+        failedPeer = undefined;
+        publish({ transportError: null });
+      }
+    },
     close: (peer) => {
       authenticated.delete(peer);
       publish({
@@ -244,39 +276,44 @@ async function connectHost() {
           });
           return;
         }
-        authenticated.add(peer);
+        authenticated.set(peer, {
+          peer,
+          name: message.name,
+          credential: message.credential,
+        });
         if (!state.peers.includes(peer))
           publish({ peers: [...state.peers, peer] });
         if (old) sendSnapshot(peer);
-        else {
-          publish({
-            requests: [
-              ...state.requests.filter((r) => r.peer !== peer),
-              { peer, name: message.name, credential: message.credential },
-            ],
-          });
-          welcome(peer);
-        }
+        else welcome(peer);
       } else if (authenticated.has(peer) && message.type === "request-seat") {
-        const request = state.requests.find((r) => r.peer === peer);
+        if (state.host?.associations.some((a) => a.peer === peer)) return;
+        const request = authenticated.get(peer);
         if (
           request &&
+          !state.host?.associations.some((a) => a.seat === message.seat) &&
           sessionStore
             .getSnapshot()
             .current?.core.players.some((p) => p.id === message.seat)
         ) {
           publish({
-            requests: state.requests.map((r) =>
-              r.peer === peer
-                ? { ...r, seat: message.seat, name: message.name ?? r.name }
-                : r,
-            ),
+            requests: [
+              ...state.requests.filter((r) => r.peer !== peer),
+              {
+                ...request,
+                seat: message.seat,
+                name: message.name ?? request.name,
+              },
+            ],
           });
-          transport?.send(peer, {
-            type: "notice",
-            version: 1,
-            message: "Waiting for the host to approve your seat.",
-          });
+          if (message.id)
+            transport?.send(peer, {
+              type: "seat-received",
+              version: 1,
+              id: message.id,
+            });
+        } else if (request) {
+          rejectSeat(peer, message.seat);
+          welcome(peer);
         }
       } else if (authenticated.has(peer) && message.type === "snapshot-request")
         sendSnapshot(peer);
@@ -330,6 +367,7 @@ async function connectHost() {
     const key = `${local.current.revision}:${local.recoveryPending}`;
     if (key === last) return;
     last = key;
+    rejectRemovedSeats();
     for (const peer of state.peers) {
       sendSnapshot(peer);
       welcome(peer);
@@ -337,17 +375,22 @@ async function connectHost() {
   });
   await transport.start();
 }
+function rejectRemovedSeats() {
+  const players = sessionStore.getSnapshot().current?.core.players;
+  for (const request of state.requests) {
+    if (!players?.some((p) => p.id === request.seat))
+      rejectSeat(request.peer, request.seat, true);
+  }
+}
+function rejectSeat(peer: string, seat: string, removed = false) {
+  publish({ requests: state.requests.filter((r) => r.peer !== peer) });
+  transport?.send(peer, { type: "seat-rejected", version: 1, seat, removed });
+}
 export async function approvePhone(peer: string) {
   return hostMutation(async () => {
+    rejectRemovedSeats();
     const request = state.requests.find((r) => r.peer === peer);
-    if (
-      !request?.seat ||
-      !state.host ||
-      !sessionStore
-        .getSnapshot()
-        .current?.core.players.some((p) => p.id === request.seat)
-    )
-      throw new Error("Choose an available seat first.");
+    if (!request || !state.host) return;
     const host = {
       ...state.host,
       associations: approveSeat(state.host.associations, {
@@ -368,6 +411,8 @@ export async function approvePhone(peer: string) {
       });
     await saveHost(host);
     publish({ host, requests: state.requests.filter((r) => r.peer !== peer) });
+    for (const other of state.requests)
+      if (other.seat === request.seat) rejectSeat(other.peer, request.seat);
     sendSnapshot(peer);
     for (const id of state.peers) welcome(id);
   });
@@ -414,6 +459,7 @@ export async function disableJoining(closeRemote = true) {
   publish({
     role: null,
     host: null,
+    transportError: null,
     connected: false,
     peers: [],
     requests: [],
@@ -442,6 +488,8 @@ export async function joinPhone(
           seat: null,
           pending: null,
         };
+  if (guest.peer !== existing?.peer)
+    await pokerOwner.fresh(guest.peer, detachGuest);
   await saveGuest(guest);
   publish({
     guest,
@@ -453,11 +501,37 @@ export async function joinPhone(
   });
   await connectGuest();
 }
+async function clearSeat(notice: string) {
+  const value = {
+    ...state.guest!,
+    seat: null,
+    session: null,
+    pending: null,
+    requestedSeat: null,
+  };
+  progress.roster(true);
+  publish({
+    guest: value,
+    current: null,
+    seat: null,
+    connected: false,
+    paused: true,
+    busy: false,
+    notice,
+  });
+  if (unresolved) {
+    clearTimeout(unresolved.timer);
+    unresolved.reject(new Error(notice));
+    unresolved = undefined;
+  }
+  await saveGuest(value);
+}
 async function connectGuest() {
   const guest = state.guest!;
   let resubmitted = false;
   transport?.stop();
-  publish({ connected: false, paused: true });
+  if (!guest.seat) progress.connect();
+  publish({ connected: false, paused: true, notice: "", transportError: null });
   transport = new PeerTransport({
     endpoint: guest.endpoint,
     room: guest.room,
@@ -465,13 +539,14 @@ async function connectGuest() {
     credential: guest.credential,
     peer: guest.peer,
     role: "guest",
+    peerError: (_peer, transportError) => publish({ transportError }),
     status: (_connected, error, expired) => {
       // Only an authoritative snapshot, rather than signaling readiness, enables actions.
       if (!_connected)
         publish({
           connected: false,
           paused: true,
-          ...(error ? { error } : {}),
+          ...(error ? { transportError: error } : {}),
         });
       if (expired)
         void leavePhone("This invitation has expired or the table has closed.");
@@ -489,12 +564,14 @@ async function connectGuest() {
       if (state.guest!.requestedSeat && !state.guest!.seat)
         transport?.sendHost({
           type: "request-seat",
+          id: progress.replay(),
           version: 1,
           seat: state.guest!.requestedSeat,
           name: state.guest!.name,
         });
     },
     close: () => {
+      if (!state.guest?.seat) progress.disconnected();
       publish({ connected: false, paused: true });
       if (unresolved) {
         clearTimeout(unresolved.timer);
@@ -508,6 +585,7 @@ async function connectGuest() {
     },
     message: async (_peer, message) => {
       if (!state.guest) return;
+      if (state.transportError) publish({ transportError: null });
       if (message.type === "snapshot") {
         const next = restoreSession(message.session);
         if (
@@ -517,6 +595,7 @@ async function connectGuest() {
           transport?.sendHost({ type: "snapshot-request", version: 1 });
           return;
         }
+        progress.reset();
         const gap =
           !!state.current && next.revision > state.current.revision + 1;
         // Each update is a complete snapshot: a revision gap needs no speculative replay.
@@ -539,7 +618,19 @@ async function connectGuest() {
           resubmitted = true;
           transport?.sendHost(value.pending);
         }
-      } else if (message.type === "welcome") publish({ seats: message.seats });
+      } else if (message.type === "welcome") {
+        // Hosts send rosters only to unbound phones.
+        if (state.guest.seat) await clearSeat(seatRevoked);
+        else progress.roster();
+        publish({ seats: message.seats });
+      } else if (message.type === "seat-rejected") {
+        if (state.guest.requestedSeat === message.seat)
+          await clearSeat(
+            message.removed
+              ? "That seat is no longer available. Choose another seat."
+              : seatTaken,
+          );
+      } else if (message.type === "seat-received") progress.receipt(message.id);
       else if (
         message.type === "ack" &&
         state.guest.pending?.id === message.id
@@ -562,25 +653,12 @@ async function connectGuest() {
         }
       } else if (message.type === "notice") {
         if (message.revoked) {
-          const value = { ...state.guest, seat: null, pending: null };
-          await saveGuest(value);
-          publish({
-            guest: value,
-            seat: null,
-            paused: true,
-            busy: false,
-            notice: message.message,
-          });
-          if (unresolved) {
-            clearTimeout(unresolved.timer);
-            unresolved.reject(new Error(message.message));
-            unresolved = undefined;
-          }
+          await clearSeat(message.message);
           transport?.sendHost({
             type: "hello",
             version: 1,
-            credential: value.credential,
-            name: value.name,
+            credential: state.guest.credential,
+            name: state.guest.name,
           });
         } else publish({ notice: message.message });
       } else if (message.type === "closed")
@@ -599,14 +677,15 @@ export async function requestSeat(seat: string, name: string) {
     requestedSeat: seat,
   };
   await saveGuest(value);
-  publish({ guest: value });
+  publish({ guest: value, notice: "", error: null });
+  const id = progress.send();
   transport?.sendHost({
     type: "request-seat",
+    id,
     version: 1,
     seat,
     name: value.name,
   });
-  publish({ notice: "Waiting for the host to approve your seat." });
 }
 export async function submit(command: Command, expectedRevision?: number) {
   const shown =
@@ -677,8 +756,34 @@ export async function reconnectPhones() {
   if (state.role === "host") await connectHost();
   else if (state.role === "guest") await connectGuest();
 }
+function detachGuest() {
+  transport?.stop();
+  progress.reset();
+  transport = undefined;
+  if (unresolved) {
+    clearTimeout(unresolved.timer);
+    unresolved.reject(
+      new Error("This phone connection is already active in another tab."),
+    );
+    unresolved = undefined;
+  }
+  publish({
+    role: null,
+    guest: null,
+    current: null,
+    seat: null,
+    connected: false,
+    paused: true,
+    busy: false,
+    seats: [],
+    transportError: null,
+    error: null,
+    notice: "This phone connection is already active in another tab.",
+  });
+}
 export async function leavePhone(notice = "You left the table.") {
   transport?.stop();
+  progress.reset();
   transport = undefined;
   if (unresolved) {
     clearTimeout(unresolved.timer);
@@ -695,6 +800,7 @@ export async function leavePhone(notice = "You left the table.") {
     paused: true,
     busy: false,
     seats: [],
+    transportError: null,
     error: null,
     notice,
   });

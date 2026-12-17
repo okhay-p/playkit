@@ -90,6 +90,7 @@ async function start(role: "host" | "guest", onOpen = (_peer: string) => {}) {
     message() {},
     close() {},
     status() {},
+    peerError() {},
   });
   await transport.start();
   return Socket.instances[0];

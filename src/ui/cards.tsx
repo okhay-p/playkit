@@ -96,6 +96,54 @@ export function BoardCards({
   );
 }
 
+function contestedSeats(pots: ReturnType<typeof buildPots>) {
+  return new Set(
+    pots.filter((p) => p.eligible.length > 1).flatMap((p) => p.eligible),
+  );
+}
+function cannotMuck(
+  pots: ReturnType<typeof buildPots>,
+  mucked: string[],
+  player: string,
+) {
+  return pots.some(
+    (pot) =>
+      pot.eligible.includes(player) &&
+      !pot.eligible.some((id) => id !== player && !mucked.includes(id)),
+  );
+}
+export function ShowdownProgress({ core }: { core: Core }) {
+  const pots = buildPots(core);
+  const required = contestedSeats(pots);
+  if (!required.size) return null;
+  const missing = core.players.filter(
+    (p) =>
+      required.has(p.id) &&
+      !core.mucked.includes(p.id) &&
+      core.hands[p.id]?.length !== 2,
+  );
+  const mandatory = missing.filter((p) => cannotMuck(pots, core.mucked, p.id));
+  const optional = missing.filter((p) => !mandatory.includes(p));
+  return (
+    <div className="mt-3 text-sm text-slate-700" role="status">
+      <p className="font-bold">{core.board.length} of 5 board cards</p>
+      {core.board.length < 5 && (
+        <p>Enter all five community cards before previewing payout.</p>
+      )}
+      {mandatory.length > 0 && (
+        <p>
+          Enter both hole cards for {mandatory.map((p) => p.name).join(", ")}.
+        </p>
+      )}
+      {optional.length > 0 && (
+        <p>
+          Add missing hole cards or muck the hand for{" "}
+          {optional.map((p) => p.name).join(", ")}.
+        </p>
+      )}
+    </div>
+  );
+}
 export function Cards({ core: c, close }: { core: Core; close: () => void }) {
   const { busy } = useSession();
   const form = useFirstEmptySlotFocus();
@@ -115,6 +163,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
   const [mucked, setMucked] = useState(c.mucked);
   const [error, setError] = useState("");
   const pots = buildPots(c);
+  const required = contestedSeats(pots);
   const used = [
     ...board,
     ...Object.entries(hands)
@@ -153,8 +202,12 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
         }}
       >
         <h3 className="mb-2 font-bold">Community cards</h3>
+        <p className="mb-2 text-sm" role="status">
+          {board.filter(Boolean).length} of 5 board cards
+        </p>
         <div className="mb-5">
           <CardSlots
+            required={required.size > 0}
             values={board}
             labels={board.map((_, i) => `Community card ${i + 1}`)}
             used={used}
@@ -168,12 +221,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
             .filter((p) => p.status === "active")
             .map((p) => {
               const muck = mucked.includes(p.id);
-              const cannotMuck = pots.some(
-                (pot) =>
-                  pot.eligible.includes(p.id) &&
-                  pot.eligible.filter((id) => !mucked.includes(id)).length ===
-                    1,
-              );
+              const lastClaimant = cannotMuck(pots, mucked, p.id);
               return (
                 <div key={p.id} className="rounded-2xl bg-slate-50 p-4">
                   <div className="mb-3 flex items-center justify-between">
@@ -182,7 +230,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
                       <input
                         type="checkbox"
                         checked={muck}
-                        disabled={busy || (!muck && cannotMuck)}
+                        disabled={busy || (!muck && lastClaimant)}
                         onChange={(e) =>
                           setMucked(
                             e.target.checked
@@ -194,7 +242,13 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
                       Muck
                     </label>
                   </div>
+                  {!muck && required.has(p.id) && (
+                    <p className="mb-2 text-sm">
+                      {hands[p.id].filter(Boolean).length} of 2 hole cards
+                    </p>
+                  )}
                   <CardSlots
+                    required={!muck && required.has(p.id)}
                     values={hands[p.id]}
                     labels={hands[p.id].map(
                       (_, i) => `${p.name} card ${i + 1}`,
@@ -209,7 +263,7 @@ export function Cards({ core: c, close }: { core: Core; close: () => void }) {
                     }
                     className="grid grid-cols-2 gap-3"
                   />
-                  {cannotMuck && !muck && (
+                  {lastClaimant && !muck && (
                     <p className="mt-2 text-xs text-slate-500">
                       This hand must keep a claim to at least one pot.
                     </p>

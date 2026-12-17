@@ -18,7 +18,7 @@ async function confirm(page: Page) {
 }
 async function action(page: Page, name: string) {
   await page.getByRole("button", { name, exact: true }).click();
-  await confirm(page);
+  if (name !== "Check") await confirm(page);
 }
 async function enable(host: Page, seats = 4) {
   await host.goto("/poker/new");
@@ -58,6 +58,12 @@ async function join(
   await picker.selectOption({ label: seat });
   await page.getByLabel("Your name", { exact: true }).fill(name);
   await page.getByRole("button", { name: "Request seat", exact: true }).click();
+  await expect(
+    page.getByText("Request delivered", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Waiting for host", { exact: true }),
+  ).toBeVisible();
   await host
     .getByRole("button", { name: `Approve ${name}`, exact: true })
     .click();
@@ -500,6 +506,220 @@ test("seat request pairs a name with a seat, survives reload, and renames only o
     await expect(
       phone.getByText("Your seat: Oakkar", { exact: true }),
     ).toBeVisible({ timeout: 35_000 });
+  } finally {
+    await context.close();
+  }
+});
+
+test("a lost seat request times out before receipt, then retry waits for host approval", async ({
+  page: host,
+  browser,
+}) => {
+  const link = await enable(host);
+  await host.getByRole("button", { name: "Close dialog" }).click();
+  await expect(host.getByRole("dialog")).toHaveCount(0);
+  await expect(host.getByText("Joining open", { exact: true })).toBeVisible();
+  await host.context().setOffline(true);
+  await expect(
+    host.getByText("Joining disconnected", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    host.getByRole("button", { name: "Reconnect", exact: true }),
+  ).toBeEnabled();
+  await host.context().setOffline(false);
+  await expect(host.getByText("Joining open", { exact: true })).toBeVisible();
+  const phone = await browser.newPage();
+  try {
+    await phone.clock.install();
+    await phone.goto(link);
+    await phone.evaluate(() => {
+      const original = RTCDataChannel.prototype.send;
+      RTCDataChannel.prototype.send = function (
+        this: RTCDataChannel,
+        data: unknown,
+      ) {
+        if (
+          typeof data === "string" &&
+          JSON.parse(JSON.parse(data).text).type === "request-seat"
+        ) {
+          RTCDataChannel.prototype.send = original;
+          return;
+        }
+        Reflect.apply(original, this, [data]);
+      };
+    });
+    await phone.getByRole("button", { name: "Join table" }).click();
+    const picker = phone.getByLabel("Choose your seat");
+    await expect(picker).toBeVisible({ timeout: 35000 });
+    await picker.selectOption({ label: "Alex" });
+    await phone.getByLabel("Your name").fill("Alex");
+    await phone.getByRole("button", { name: "Request seat" }).click();
+    await expect(phone.getByText("Sending request…")).toBeVisible();
+    await phone.clock.fastForward(16000);
+    await expect(phone.getByText(/timed out before delivery/)).toBeVisible();
+    await expect(phone.getByText("Request delivered")).toHaveCount(0);
+    await phone.getByRole("button", { name: "Retry request" }).click();
+    await expect(
+      phone.getByText("Request delivered", { exact: true }),
+    ).toBeVisible({ timeout: 35000 });
+    await expect(
+      host.getByRole("button", { name: "Review 1 seat request" }),
+    ).toBeVisible();
+    await phone.clock.fastForward(61000);
+    await expect(phone.getByText(/host approval timed out/)).toBeVisible();
+    await expect(
+      phone.getByRole("button", { name: "Retry request" }),
+    ).toBeEnabled();
+  } finally {
+    await phone.close();
+  }
+});
+
+test("removing a requested player cancels approval and returns the phone to seat selection", async ({
+  page: host,
+  browser,
+}) => {
+  const link = await enable(host);
+  const phone = await browser.newPage();
+  try {
+    await phone.goto(link);
+    await phone.getByRole("button", { name: "Join table" }).click();
+    const picker = phone.getByLabel("Choose your seat");
+    await picker.selectOption({ label: "Alex" });
+    await phone.getByLabel("Your name").fill("Alex");
+    await phone.getByRole("button", { name: "Request seat" }).click();
+    await expect(
+      host.getByRole("button", { name: "Approve Alex" }),
+    ).toBeVisible();
+    await host.getByRole("button", { name: "Close dialog" }).click();
+    await host.getByRole("button", { name: "Table", exact: true }).click();
+    await host
+      .getByRole("button", { name: "Remove", exact: true })
+      .first()
+      .click();
+    await host.getByRole("button", { name: "Confirm removal" }).click();
+    await expect(phone.getByText(/seat is no longer available/)).toBeVisible();
+    await expect(phone.getByText("Connected · choose a seat")).toBeVisible();
+    await expect(picker).toHaveValue("");
+    await expect(picker.locator("option", { hasText: "Alex" })).toHaveCount(0);
+    await host.getByRole("button", { name: "Close dialog" }).click();
+    await expect(
+      host.getByRole("button", { name: "Review 1 seat request" }),
+    ).toHaveCount(0);
+    await host.getByRole("button", { name: "Invite", exact: true }).click();
+    await expect(
+      host.getByRole("button", { name: "Approve Alex" }),
+    ).toHaveCount(0);
+  } finally {
+    await phone.close();
+  }
+});
+
+test("same-profile Poker guests compete, recover revoked seats and isolate negotiation failures", async ({
+  page: host,
+  browser,
+}) => {
+  const link = await enable(host);
+  const context = await browser.newContext();
+  await context.addInitScript(() =>
+    Object.defineProperty(navigator, "locks", { value: undefined }),
+  );
+  try {
+    const first = await context.newPage(),
+      second = await context.newPage();
+    for (const [phone, name] of [
+      [first, "Casey"],
+      [second, "Alex"],
+    ] as const) {
+      await phone.goto(link);
+      await phone.getByRole("button", { name: "Join table" }).click();
+      await phone
+        .getByLabel("Choose your seat")
+        .selectOption({ label: "Casey" });
+      await phone.getByLabel("Your name").fill(name);
+      await phone.getByRole("button", { name: "Request seat" }).click();
+      await expect(phone.getByText("Request delivered")).toBeVisible();
+    }
+    await host.getByRole("button", { name: "Approve Casey" }).click();
+    await expect(first.getByText("Your seat: Casey")).toBeVisible();
+    await expect(second.getByText(/seat was taken/)).toBeVisible();
+    await expect(
+      host.getByRole("button", { name: "Approve Alex" }),
+    ).toHaveCount(0);
+    await expect(second.getByLabel("Choose your seat")).toHaveValue("");
+    await second.reload();
+    await expect(second.getByLabel("Choose your seat")).toHaveValue("");
+    await second.getByLabel("Choose your seat").selectOption({ label: "Alex" });
+    await second.getByRole("button", { name: "Request seat" }).click();
+    await host.getByRole("button", { name: "Approve Alex" }).click();
+    await expect(second.getByText("Your seat: Alex")).toBeVisible();
+    await second.evaluate(() => sessionStorage.setItem("e2e-fail-ice", "1"));
+    await second.addInitScript(() => {
+      const realFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.includes("/ice") && sessionStorage.getItem("e2e-fail-ice")) {
+          sessionStorage.removeItem("e2e-fail-ice");
+          return new Response(
+            JSON.stringify({ error: "Startup unavailable" }),
+            {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+        return realFetch(input, init);
+      };
+    });
+    await second.goto("about:blank");
+    await host.getByRole("button", { name: "Disconnect Alex" }).click();
+    await second.goto("/poker");
+    await expect(second.getByRole("alert")).toHaveText("Startup unavailable");
+    await second.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(second.getByText("Set up a table")).toHaveCount(0);
+    await expect(second.getByText(/host disconnected your seat/)).toBeVisible({
+      timeout: 35000,
+    });
+    await expect(second.getByRole("alert")).toHaveCount(0);
+    await expect(second.getByLabel("Choose your seat")).toHaveValue("");
+    await host.getByRole("button", { name: "Close dialog" }).click();
+    const extra = await context.newPage();
+    await extra.goto("/");
+    await expect(
+      extra.getByText("Shared device", { exact: true }),
+    ).toBeVisible();
+    await host.evaluate(() => {
+      const original = RTCPeerConnection.prototype.createOffer;
+      RTCPeerConnection.prototype.createOffer = function () {
+        RTCPeerConnection.prototype.createOffer = original;
+        throw new Error("Simulated failed offer");
+      };
+    });
+    await extra.goto(link);
+    await extra.getByRole("button", { name: "Join table" }).click();
+    await expect(host.getByText(/Connection negotiation failed/)).toBeVisible();
+    await expect(host.getByText("Joining open", { exact: true })).toBeVisible();
+    await expect(
+      host.getByRole("button", { name: "Reconnect", exact: true }),
+    ).toHaveCount(0);
+    await extra.getByRole("button", { name: "Reconnect to host" }).click();
+    await expect(extra.getByLabel("Choose your seat")).toBeVisible({
+      timeout: 35000,
+    });
+    await expect(host.getByText(/Connection negotiation failed/)).toHaveCount(
+      0,
+    );
+    await host.getByRole("button", { name: "Start hand" }).click();
+    await confirm(host);
+    await action(first, "Call 10");
+    await expect(
+      host.getByText("Casey called 10", { exact: true }),
+    ).toBeVisible();
   } finally {
     await context.close();
   }
