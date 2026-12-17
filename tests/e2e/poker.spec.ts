@@ -698,3 +698,37 @@ test("typing and tabbing saves five board cards and updates showdown guidance", 
   await expect(page.getByText("Enter both hole cards for Alex.")).toBeVisible();
   await expect(page.getByText(/or muck the hand for Alex/)).toHaveCount(0);
 });
+
+test("saving typed showdown cards succeeds even when a card picker list is open", async ({
+  page,
+}) => {
+  await setup(page);
+  await act(page, "Fold");
+  await act(page, "Fold");
+  await act(page, /Call/);
+  await page.getByRole("button", { name: "Check" }).click();
+  for (const street of ["Flop", "Turn", "River"]) {
+    await page.getByRole("button", { name: `${street} dealt` }).click();
+    await page.getByRole("button", { name: "Check" }).click();
+    await page.getByRole("button", { name: "Check" }).click();
+  }
+  await page.getByRole("button", { name: "Enter cards", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  for (const card of ["2c", "5d", "8h", "js", "qc", "as", "ah", "ks", "kh"]) {
+    await page.keyboard.type(card);
+    await page.keyboard.press("Tab");
+  }
+  await expect(dialog.getByText("5 of 5 board cards")).toBeVisible();
+  // Focus a card slot so the picker listbox is open above Save when clicking Save.
+  await page.getByLabel("Community card 1").click();
+  await expect(dialog.getByRole("listbox")).toBeVisible();
+  await page.getByRole("button", { name: "Save showdown cards" }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByText("5 of 5 board cards")).toBeVisible();
+  const state = (await saved(page)).core;
+  expect(state.board).toEqual(["2c", "5d", "8h", "Js", "Qc"]);
+  expect(Object.values(state.hands)).toEqual([
+    ["As", "Ah"],
+    ["Ks", "Kh"],
+  ]);
+});

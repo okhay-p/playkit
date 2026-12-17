@@ -61,7 +61,23 @@ export function Modal({
   const titleId = useId();
   const [closing, setClosing] = useState(false);
   const dismissing = useRef(false);
+  const backdropDown = useRef(false);
   const latestClose = useRef(close);
+  function isBackdrop(event: {
+    target: EventTarget;
+    currentTarget: HTMLDialogElement;
+    clientX: number;
+    clientY: number;
+  }) {
+    if (event.target !== event.currentTarget) return false;
+    const r = event.currentTarget.getBoundingClientRect();
+    return (
+      event.clientX < r.left ||
+      event.clientX > r.right ||
+      event.clientY < r.top ||
+      event.clientY > r.bottom
+    );
+  }
   useEffect(() => {
     latestClose.current = close;
   }, [close]);
@@ -112,8 +128,13 @@ export function Modal({
         event.preventDefault();
         close();
       }}
+      onPointerDown={(event) => {
+        backdropDown.current = isBackdrop(event);
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) dismiss();
+        const fromBackdrop = backdropDown.current;
+        backdropDown.current = false;
+        if (fromBackdrop && isBackdrop(event)) dismiss();
       }}
       className="sheet m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-xl overflow-y-auto p-6 text-play-ink max-sm:mb-0 max-sm:w-full max-sm:max-w-none max-sm:rounded-b-none max-sm:pb-[calc(1.5rem+env(safe-area-inset-bottom,0px))]"
     >
